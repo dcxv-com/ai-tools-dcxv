@@ -265,7 +265,11 @@ def _billing_tools(c, unanswered=None):
             unanswered.add(idem)
             raise DcxvError(unknown)
         if r.get('err') or not r.get('id'):
-            raise DcxvError(f'Order refused: {r.get("err") or "no product id"}' + (f' ({r["code"]})' if r.get('code') else '') + '. Nothing was ordered')
+            why = (r.get('err') or 'no product id') + (f' ({r["code"]})' if r.get('code') else '')
+            # a refused repeat says nothing about the unanswered first call, which may have ordered
+            if idem in unanswered:
+                raise DcxvError(f'This call was refused: {why}. The earlier call with idem {idem} may have ordered: check list_servers before using a new idem')
+            raise DcxvError(f'Order refused: {why}. Nothing was ordered')
         if not _paid(r.get('next_pay')):
             raise DcxvError(f'Order {r["id"]} was created but not paid (balance too low): it is charged automatically on a top-up within 7 days, '
                             'or remove it in the portal. Do not order again')

@@ -193,7 +193,12 @@ const billingTools = (gql, unanswered = new Set()) => ({
         unanswered.add(a.idem)
         throw new DcxvError(unknown)
       }
-      if (r.err || !r.id) throw new DcxvError(`Order refused: ${r.err || 'no product id'}${r.code ? ` (${r.code})` : ''}. Nothing was ordered`)
+      if (r.err || !r.id) {
+        const why = `${r.err || 'no product id'}${r.code ? ` (${r.code})` : ''}`
+        // a refused repeat says nothing about the unanswered first call, which may have ordered
+        if (unanswered.has(a.idem)) throw new DcxvError(`This call was refused: ${why}. The earlier call with idem ${a.idem} may have ordered: check listServers before using a new idem`)
+        throw new DcxvError(`Order refused: ${why}. Nothing was ordered`)
+      }
       if (!paid(r.next_pay)) {
         throw new DcxvError(`Order ${r.id} was created but not paid (balance too low): it is charged automatically on a top-up within 7 days, or remove it in the portal. Do not order again`)
       }

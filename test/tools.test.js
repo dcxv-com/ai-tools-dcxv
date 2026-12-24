@@ -291,6 +291,20 @@ describe('billing tool', () => {
     await expect(t.orderCloudServer.execute({ ...spec, idem: 'agent-run-0002' }, {})).rejects.toThrow(/Balance too low/)
     expect(ordered()).toBe(false)
   })
+  test('a null answer also marks the idem; a refused repeat does not claim nothing was ordered', async () => {
+    ready(() => null)
+    const t = b()
+    await expect(t.orderCloudServer.execute(spec, {})).rejects.toThrow(/outcome unknown/)
+    answers.userMy = { rest: 2.5, overdraft: false }
+    answers.productOrder = () => ({ id: null, err: 'rate limit', code: 'RATE_LIMIT' })
+    calls = []
+    const err = await t.orderCloudServer.execute(spec, {}).catch(e => e)
+    expect(ordered()).toBe(true)
+    expect(err.message).not.toMatch(/Nothing was ordered/)
+    expect(err.message).toMatch(/may have ordered: check listServers/)
+    answers.productOrder = () => ({ id: 1001, next_pay: 1800000000 })
+    expect((await t.orderCloudServer.execute(spec, {})).id).toBe(1001)
+  })
   test('a reseller-funded sub-account (parent_pays) may order with no balance', async () => {
     ready()
     answers.userMy = { rest: 0, overdraft: false, parent_pays: true }

@@ -333,6 +333,22 @@ def test_retry_of_unanswered_idem_skips_balance_check(api):
     assert 'productOrder' not in api.names()
 
 
+def test_null_answer_marks_idem_and_refused_repeat_is_not_nothing(api):
+    ready(api, lambda v: None)
+    t = tools(api, allow_billing=True)['order_cloud_server']
+    with pytest.raises(DcxvError, match='outcome unknown'):
+        t(**OSPEC)
+    api.answers['userMy'] = {'rest': 2.5, 'overdraft': False}
+    api.answers['productOrder'] = {'id': None, 'err': 'rate limit', 'code': 'RATE_LIMIT'}
+    api.calls.clear()
+    with pytest.raises(DcxvError) as e:
+        t(**OSPEC)
+    assert 'productOrder' in api.names()
+    assert 'Nothing was ordered' not in str(e.value) and 'may have ordered: check list_servers' in str(e.value)
+    api.answers['productOrder'] = {'id': 1001, 'next_pay': 1800000000}
+    assert t(**OSPEC)['id'] == 1001
+
+
 def test_order_lost_answer_is_unknown(api):
     ready(api)
     c = DcxvClient(api_key=KEY, base_url=api.base)
