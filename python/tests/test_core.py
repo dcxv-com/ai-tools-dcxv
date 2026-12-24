@@ -8,6 +8,7 @@ from dcxv_tools import DcxvClient, DcxvError, get_tools
 
 READ = {'list_servers', 'get_server', 'list_os', 'list_clusters', 'quote_cloud_price', 'get_balance', 'list_dns_zones', 'get_dns_zone'}
 SPEC = {'cluster': 16, 'cores': 2, 'ram_gb': 4, 'disk_gb': 40, 'os_id': 26}
+OSPEC = {**SPEC, 'idem': 'agent-run-0001'}
 
 
 def tools(api, **kw):
@@ -146,6 +147,30 @@ def test_transport_errors(api, path, msg):
     assert api.calls == []  # the redirect was not followed
 
 
+def test_truncated_body_is_dcxv_error_without_key(api):
+    import socket
+    import threading
+    srv = socket.socket()
+    srv.bind(('127.0.0.1', 0))
+    srv.listen(1)
+
+    def serve():
+        conn, _ = srv.accept()
+        conn.recv(65536)
+        conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{"da')
+        conn.close()
+    threading.Thread(target=serve, daemon=True).start()
+    c = DcxvClient(api_key=KEY, base_url=f'http://127.0.0.1:{srv.getsockname()[1]}', timeout=5)
+    with pytest.raises(DcxvError) as e:
+        c.request('query { productOS { id } }')
+    srv.close()
+    assert e.value.transport and e.value.__context__ is None
+    tb = e.value.__traceback__
+    while tb:
+        assert KEY not in repr({k: v for k, v in tb.tb_frame.f_locals.items() if k != 'self'})
+        tb = tb.tb_next
+
+
 def test_network_error_hides_key():
     with pytest.raises(DcxvError) as e:
         DcxvClient(api_key=KEY, base_url='http://127.0.0.1:1', timeout=5).request('query { productOS { id } }')
@@ -171,9 +196,10 @@ def test_scope_hint_and_no_data(api):
     ('set_dns_record', {'domain': 'example.com', 'name': 'www', 'type': 'A', 'rdata': 'a\nb'}),
     ('set_dns_record', {'domain': 'example.com', 'name': '-x', 'type': 'A', 'rdata': '1.2.3.4'}),
     ('set_dns_record', {'domain': 'example.com', 'name': 'www', 'type': 'A', 'rdata': '1.2.3.4', 'ttl': 59}),
-    ('order_cloud_server', {**SPEC, 'cores': 97}), ('order_cloud_server', {**SPEC, 'backup': 8}),
-    ('order_cloud_server', {**SPEC, 'ips': 0}), ('order_cloud_server', {**SPEC, 'idem': 'short'}),
-    ('order_cloud_server', {**SPEC, 'hostname': '-bad'}), ('order_cloud_server', {k: v for k, v in SPEC.items() if k != 'os_id'}),
+    ('order_cloud_server', {**OSPEC, 'cores': 97}), ('order_cloud_server', {**OSPEC, 'backup': 31}),
+    ('order_cloud_server', SPEC), ('get_server', {'id': 2**31}),
+    ('order_cloud_server', {**OSPEC, 'ips': 0}), ('order_cloud_server', {**OSPEC, 'idem': 'short'}),
+    ('order_cloud_server', {**OSPEC, 'hostname': '-bad'}), ('order_cloud_server', {k: v for k, v in OSPEC.items() if k != 'os_id'}),
 ])
 def test_invalid_args_send_nothing(api, name, args):
     with pytest.raises(DcxvError, match='Nothing was sent'):
@@ -214,29 +240,86 @@ def test_set_dns_record(api):
 
 # --- billing
 
+RICH = {'rest': 100, 'overdraft': False, 'curr': 'EUR'}
+
+
+def ready(api, order=None):
+    api.answers.update(productOS=OS, productCalcPrice={'price': 12.5, 'ok': True}, userMy=RICH,
+                       productOrder=order or (lambda v: {'id': 1001, 'price': v['inp']['price'], 'next_pay': 1800000000, 'err': None}))
+
+
+def order(api, **kw):
+    return tools(api, allow_billing=True)['order_cloud_server'](**{**OSPEC, **kw})
+
+
 def test_order_at_quoted_price(api):
-    api.answers.update(productOS=OS, productCalcPrice={'price': 12.5, 'ok': True},
-                       productOrder=lambda v: {'id': 1001, 'price': v['inp']['price'], 'err': None})
-    assert tools(api, allow_billing=True)['order_cloud_server'](**SPEC, hostname='web-1', idem='agent-run-0001')['id'] == 1001
-    assert api.names() == ['productOS', 'productCalcPrice', 'productOrder']
-    assert api.calls[2]['body']['variables']['inp'] == {'type': 'cloud', 'vid': 16, 'cores': 2, 'ram': '4', 'hdd': '40', 'ip': 1, 'backup': 0,
+    ready(api)
+    assert order(api, hostname='web-1')['id'] == 1001
+    assert api.names() == ['productOS', 'productCalcPrice', 'userMy', 'productOrder']
+    assert api.calls[3]['body']['variables']['inp'] == {'type': 'cloud', 'vid': 16, 'cores': 2, 'ram': '4', 'hdd': '40', 'ip': 1, 'backup': 0,
                                                         'oid': 26, 'os': 'Ubuntu 26.04', 'hostname': 'web-1', 'idem': 'agent-run-0001', 'price': 12.5}
-    assert not re.search(r'\bpass\b', api.calls[2]['body']['query'])
+    assert not re.search(r'\bpass\b', api.calls[3]['body']['query'])
 
 
-@pytest.mark.parametrize('calc', [{'price': 0, 'ok': False, 'reason': 'unknown_vid'}, None])
-def test_order_refused_quote_no_order(api, calc):
-    api.answers.update(productOS=OS, productCalcPrice=calc)
+@pytest.mark.parametrize('next_pay', ['2027-01-24T00:00:00.000Z', '1800000000', 1800000000.5])
+def test_order_paid_forms(api, next_pay):
+    ready(api, lambda v: {'id': 1002, 'next_pay': next_pay})
+    assert order(api)['id'] == 1002
+
+
+@pytest.mark.parametrize('calc', [{'price': 0, 'ok': False, 'reason': 'unknown_vid'}, None, {'price': 0, 'ok': True},
+                                  {'price': None, 'ok': True}, {'price': -5, 'ok': True}, {'price': 'x', 'ok': True}])
+def test_order_bad_quote_no_order(api, calc):
+    ready(api)
+    api.answers['productCalcPrice'] = calc
     with pytest.raises(DcxvError):
-        tools(api, allow_billing=True)['order_cloud_server'](**SPEC)
+        order(api)
     assert 'productOrder' not in api.names()
 
 
-@pytest.mark.parametrize('ans,msg', [({'id': None, 'err': 'rate limit', 'code': 'RATE'}, r'rate limit \(RATE\)'), (None, 'no result'), ({'id': None}, 'no product id')])
+def test_order_balance_too_low(api):
+    ready(api)
+    api.answers['userMy'] = {'rest': 12.49, 'overdraft': False}
+    with pytest.raises(DcxvError, match='Balance too low.*Nothing was ordered'):
+        order(api)
+    assert 'productOrder' not in api.names()
+
+
+@pytest.mark.parametrize('u', [{'rest': 12.5, 'overdraft': False}, {'rest': -20, 'overdraft': True}])
+def test_order_exact_balance_or_overdraft(api, u):
+    ready(api)
+    api.answers['userMy'] = u
+    assert order(api)['id'] == 1001
+
+
+@pytest.mark.parametrize('next_pay', [None, 0, '0', '0000-00-00', False])
+def test_order_created_unpaid(api, next_pay):
+    ready(api, lambda v: {'id': 1003, 'next_pay': next_pay})
+    with pytest.raises(DcxvError, match='Order 1003 was created but not paid.*Do not order again'):
+        order(api)
+
+
+@pytest.mark.parametrize('ans,msg', [({'id': None, 'err': 'rate limit', 'code': 'RATE'}, r'rate limit \(RATE\)\. Nothing was ordered'),
+                                     ({'id': None}, 'no product id'), (None, 'outcome unknown.*same idem agent-run-0001'),
+                                     ({'__raw': {'errors': [{'message': 'API key scope: billing required'}]}}, 'billing required')])
 def test_order_errors(api, ans, msg):
-    api.answers.update(productOS=OS, productCalcPrice={'price': 12.5, 'ok': True}, productOrder=ans)
+    ready(api, ans if ans is not None else (lambda v: None))
     with pytest.raises(DcxvError, match=msg):
-        tools(api, allow_billing=True)['order_cloud_server'](**SPEC)
+        order(api)
+
+
+def test_order_lost_answer_is_unknown(api):
+    ready(api)
+    c = DcxvClient(api_key=KEY, base_url=api.base)
+    real = c.request
+
+    def flaky(q, v=None):
+        if 'productOrder' in q:
+            c.url = c.url.replace('/api/', '/http500/api/')
+        return real(q, v)
+    c.request = flaky
+    with pytest.raises(DcxvError, match='outcome unknown'):
+        {t.name: t for t in get_tools(client=c, allow_billing=True)}['order_cloud_server'](**OSPEC)
 
 
 # --- the operations are the JS ones (which test/schema-sync.test.js checks against api-my SDL)

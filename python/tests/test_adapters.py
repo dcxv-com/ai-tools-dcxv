@@ -33,9 +33,15 @@ def test_langchain(api):
     with pytest.raises(ValueError):  # pydantic ValidationError
         t['get_server'].invoke({'id': 0})
     assert len(api.calls) == n
-    api.answers['productId'] = None
-    with pytest.raises(DcxvError):
-        t['get_server'].invoke({'id': 5})
+    # strict: no coercion of True / '7' / 7.0 into an id
+    for bad in (True, '7', 7.0):
+        with pytest.raises(ValueError):
+            t['power_server'].invoke({'id': bad, 'action': 'stop'})
+    assert len(api.calls) == n
+    # a refusal goes back to the model as the tool's answer (ToolMessage status error), not out of the run
+    api.answers['productSet'] = {'id': 1, 'err': 'rate limit 5'}
+    msg = t['power_server'].invoke({'type': 'tool_call', 'id': 'c1', 'name': 'power_server', 'args': {'id': 1, 'action': 'stop'}})
+    assert msg.status == 'error' and 'rate limit 5' in msg.content
 
 
 def test_llamaindex(api):
@@ -51,7 +57,7 @@ def test_llamaindex(api):
     api.answers.update(productCalcPrice={'price': 0, 'ok': False, 'reason': 'unknown_vid'})
     n = len(api.calls)
     with pytest.raises(DcxvError, match='unknown_vid'):
-        t['order_cloud_server'].call(cluster=99, cores=1, ram_gb=1, disk_gb=10, os_id=26)
+        t['order_cloud_server'].call(cluster=99, cores=1, ram_gb=1, disk_gb=10, os_id=26, idem='agent-run-0001')
     assert 'productOrder' not in [c['name'] for c in api.calls[n:]]
 
 
@@ -66,6 +72,7 @@ def test_crewai(api):
     assert api.calls[-1]['body']['variables']['inp'] == {'id': 3, 'cmd': 'START'}
     check_schema(t['quote_cloud_price'].args_schema.model_json_schema())
     n = len(api.calls)
-    with pytest.raises(ValueError, match='validation'):
-        t['power_server'].run(id=3, action='reinstall')
+    for bad in ({'id': 3, 'action': 'reinstall'}, {'id': True, 'action': 'stop'}, {'id': '3', 'action': 'stop'}):
+        with pytest.raises(ValueError, match='validation'):
+            t['power_server'].run(**bad)
     assert len(api.calls) == n

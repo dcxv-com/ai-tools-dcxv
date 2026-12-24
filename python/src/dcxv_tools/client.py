@@ -13,7 +13,17 @@ _SCOPE_HINT = ' (the API key lacks a scope: create one with read, write or billi
 
 
 class DcxvError(Exception):
-    pass
+    transport = False
+
+
+_BAD = object()
+
+
+def _transport(msg):
+    # the request may or may not have reached api-my: a write's outcome is unknown
+    e = DcxvError(msg)
+    e.transport = True
+    return e
 
 
 def base_url_of(raw):
@@ -51,20 +61,28 @@ class DcxvClient:
             'Content-Type': 'application/json',
             'Authorization': f'Bearer {self._key}',
         })
+        # the message is built inside except and raised outside it: no __context__ / traceback holding req (the key)
+        fail = None
         try:
             with _opener.open(req, timeout=self.timeout) as res:
                 text = res.read().decode('utf-8', 'replace')
         except urllib.error.HTTPError as e:
-            raise DcxvError(f'HTTP {e.code} from the DCXV API') from None
-        except (urllib.error.URLError, OSError) as e:
-            raise DcxvError(f'Network error contacting the DCXV API: {getattr(e, "reason", e)}') from None
+            fail = f'HTTP {e.code} from the DCXV API'
+        except Exception as e:  # noqa: BLE001 - URLError, OSError, timeouts, http.client.HTTPException (IncompleteRead, BadStatusLine)
+            reason = getattr(e, 'reason', '')
+            fail = f'Network error contacting the DCXV API: {type(e).__name__}' + (f' ({reason})' if isinstance(reason, (str, OSError)) and reason else '')
+        del req
+        if fail:
+            raise _transport(fail)
         # api-my answers an empty 200 to some malformed requests (a variable of the wrong type)
         if not text:
-            raise DcxvError('Empty response from the DCXV API (usually a variable of the wrong type)')
+            raise _transport('Empty response from the DCXV API (usually a variable of the wrong type)')
         try:
             data = json.loads(text)
         except ValueError:
-            raise DcxvError('Non-JSON response from the DCXV API') from None
+            data = _BAD
+        if data is _BAD:
+            raise _transport('Non-JSON response from the DCXV API')
         errors = data.get('errors') if isinstance(data, dict) else None
         if errors:
             msg = '; '.join(str((e or {}).get('message') or 'unknown error') for e in errors)

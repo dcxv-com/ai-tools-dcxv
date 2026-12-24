@@ -47,9 +47,9 @@ Options of every `get_tools()`: `api_key` (default env `DCXV_API_KEY`), `allow_w
 | `get_dns_zone` | read | records of one zone |
 | `power_server` | `allow_write`, key `write` | start, stop, shutdown, reset; returns once the server confirmed |
 | `set_dns_record` | `allow_write`, key `write` | add (domain) or replace (id) an A, AAAA, CNAME, MX, TXT, SRV or CAA record |
-| `order_cloud_server` | `allow_billing`, key `write` + `billing` | prices, then orders a cloud server; the first term is charged at once, no undo |
+| `order_cloud_server` | `allow_billing`, key `write` + `billing` | checks price and balance, then orders a cloud server; the first month is charged at once, no undo; needs an idempotency key `idem` |
 
-A failed call raises `dcxv_tools.DcxvError`: a refusal by the API, a missing scope, invalid arguments (nothing is sent), a power command the server did not confirm, a price check that failed (then nothing is ordered).
+A failed call raises `dcxv_tools.DcxvError`: a refusal by the API, a missing scope, invalid arguments (nothing is sent), a power command the server did not confirm, a price or balance check that failed (then nothing is ordered), an order whose outcome is unknown (retry with the same `idem`).
 
 Passwords are never returned: get them in the DCXV portal.
 

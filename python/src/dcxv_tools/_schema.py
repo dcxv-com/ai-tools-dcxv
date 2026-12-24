@@ -1,7 +1,7 @@
 """Tool params -> a pydantic model (every supported framework depends on pydantic; the core does not)."""
 from typing import Literal
 
-from pydantic import Field, create_model
+from pydantic import ConfigDict, Field, create_model
 
 
 def args_model(tool):
@@ -21,7 +21,8 @@ def args_model(tool):
             fields[p.name] = (t, Field(..., **kw))
         else:
             fields[p.name] = (t | None, Field(p.default, **kw))
-    return create_model(''.join(w.title() for w in tool.name.split('_')) + 'Args', **fields)
+    # strict: no '7' -> 7 or True -> 1 before the core sees it
+    return create_model(''.join(w.title() for w in tool.name.split('_')) + 'Args', __config__=ConfigDict(strict=True), **fields)
 
 
 def call(tool, kwargs):

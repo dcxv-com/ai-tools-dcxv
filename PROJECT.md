@@ -11,17 +11,17 @@ One thin DCXV toolkit for AI agent frameworks, over the same GraphQL API as `cli
 ## Behaviour
 
 - Tools (JS camelCase / Python snake_case): read = listServers, getServer, listOs (no EOL), listClusters (sellable cloud rows of the `calcPrice` JSON string), quoteCloudPrice, getBalance (money fields only), listDnsZones, getDnsZone; `allowWrite === true` adds powerServer, setDnsRecord; `allowBilling === true` adds orderCloudServer. Absent, not refused: a model cannot call what is not in the set. `'true'`, 1 etc. enable nothing. allowBilling does not need allowWrite client-side; the key needs `write` + `billing` server-side (api-my `lib/api-scopes.js`).
-- Null field = failure (prod masks resolver / scope errors as null); `errors[]` -> error, `API key scope:` gets a hint; empty 200, non-JSON, HTTP != 2xx, redirect (not followed: the key is in a header) -> error. Messages never carry the key.
+- Null field = failure (prod masks resolver / scope errors as null); `errors[]` -> error, `API key scope:` gets a hint; empty 200, non-JSON, HTTP != 2xx, redirect (not followed: the key is in a header), network / truncated body -> error marked `transport` (the request may have landed). Messages never carry the key; Python raises outside the `except` (no `__context__` holding the request).
 - baseUrl: `https://<host>` only, or `http://127.0.0.1|localhost|[::1][:port]` (tests).
 - Power: START / STOP / SHUTDOWN / RESET; success only with ret STARTED / STOPPED / SHUTTED / RESTARTED (as n8n-nodes-dcxv). No `pass`, `reinstall`, `rm`: never defined.
 - DNS: `dnsRecs` / `dnsZones` / `dnsRecMod` answer a JSON scalar (string or object); `{err}` -> error. setDnsRecord: domain = add, id = replace; neither = error before any request. No record / zone removal, no verify (billed).
-- Order: OS id resolved via `productOS` (unknown / EOL = error, nothing priced) -> `productCalcPrice` (`ok` false / null = error, no order) -> `productOrder` at that price; `err` / null / no id = error. `inpProdOrder`: ram / hdd are Strings. Optional hostname, sshkey, idem (8-64 `[A-Za-z0-9_-]`, api-my dedups by client + key). No price cap.
-- Bounds: ids positive Int32; cores 1..96, ram 1..1024, disk 1..65536, ips 1..64, backup 0..7, TTL 60..86400. JS: zod (the AI SDK validates before execute). Python: `validate()` in the core (unknown arg, bool as int, bounds, regex fullmatch -> `DcxvError ... Nothing was sent.`) plus pydantic in the adapters.
+- Order (as api-my `lib/mcp.js` orderCloud, minus its spend limit): `idem` required (8-64 `[A-Za-z0-9_-]`; api-my dedups by client + key, so a retry with it answers the first order). OS id via `productOS` (unknown / EOL = error, nothing priced) -> `productCalcPrice` (`ok` false, null, price not > 0 = error) -> `userMy`: `rest` < price without `overdraft` = refused, nothing ordered (api-my would create it unpaid and charge it on the next top-up, `lib/order-pay.js`; a reseller-funded sub-account is refused too) -> `productOrder` at that price. Transport error or null answer = "outcome unknown, check listServers, same idem is safe"; `err` / no id = refused; `next_pay` unpaid (null, 0, `0000-00-00`; else epoch seconds or a date = paid) = error "created but not paid, do not order again". `inpProdOrder`: ram / hdd are Strings. Optional hostname, sshkey. No price cap.
+- Bounds: ids positive Int32; cores 1..96, ram 1..1024, disk 1..65536, ips 1..64, backup 0..30 (api-my calcPrice), TTL 60..86400. JS: zod (the AI SDK validates before execute; a throw in execute reaches the model as a `tool-error`). Python: `validate()` in the core (unknown arg, bool as int, bounds, regex fullmatch -> `DcxvError ... Nothing was sent.`) plus strict pydantic in the adapters (no `'7'` / `True` -> int). LangChain: `DcxvError` -> `ToolException`, `handle_tool_error=True` (the refusal goes back to the model, as in the AI SDK); CrewAI / LlamaIndex raise and their agent loops report it.
 
 ## Commands
 
-- JS: `bun install`; `bun test test` (58: tools.test.js with a `Bun.serve` fake api-my + AI SDK `MockLanguageModelV3` end to end; schema-sync.test.js validates every operation and the built inputs against `../api-my/SDL` with api-my's `graphql`, skipped without it); `bun run lint`.
-- Python: `cd python && uv venv -p 3.12 .venv && uv pip install -p .venv -e '.[langchain,crewai,llamaindex,test]' && .venv/bin/python -m pytest -q` (65; stdlib `http.server` fake; `test_queries_match_js` pins `queries.py` == `src/queries.js`; adapter tests skip when a framework is missing). crewai does not install on Python 3.14 (tiktoken build): use 3.12. Build: `uv build python`.
+- JS: `bun install`; `bun test test` (64: tools.test.js with a `Bun.serve` fake api-my + AI SDK `MockLanguageModelV3` end to end; schema-sync.test.js validates every operation and the variables the tools really send against `../api-my/SDL` with api-my's `graphql`, skipped without api-my: a standalone clone proves only the count); `bun run lint`.
+- Python: `cd python && uv venv -p 3.12 .venv && uv pip install -p .venv -e '.[langchain,crewai,llamaindex,test]' && .venv/bin/python -m pytest -q` (85; stdlib `http.server` fake; `test_queries_match_js` pins `queries.py` == `src/queries.js`; adapter tests skip when a framework is missing). crewai does not install on Python 3.14 (tiktoken build): use 3.12. Build: `uv build python`.
 
 ## Publish (not done: owner's yes first)
 
@@ -37,5 +37,9 @@ One thin DCXV toolkit for AI agent frameworks, over the same GraphQL API as `cli
 
 ## Open
 
-- Not run against the live API (fake server only); `ai` 5 / 6 and zod 3 peer ranges not tested (tested: ai 7.1, zod 4.6).
-- orderCloudServer has no price cap or confirm step: the allowBilling flag and the key's scopes are the only limits.
+- Not run against the live API (fake server only); `ai` 5 / 6 and zod 3 peer ranges not tested (tested: ai 7.1, zod 4.6); frameworks tested: langchain-core 1.9, crewai 1.15, llama-index-core 0.14 on Python 3.12.
+- orderCloudServer has no spend cap and no human approval (AI SDK `needsApproval`): allowBilling, the balance check and the key's scopes are the limits. The hosted MCP (api-my) has a monthly limit per connection.
+- Account text (hostname, client_notes, notice_to_client, TXT rdata) reaches the model verbatim: a prompt-injection path once write / billing tools are on.
+- listOs lists every active OS; one without a cloud template is accepted by productOrder and never deploys (same gap in cli / MCP).
+- Python: the timeout is per socket operation, no total deadline, no response size cap (JS: AbortSignal total, no size cap). LlamaIndex `acall` runs the blocking urllib call in the loop; `DcxvCrewTool.arun` is not implemented (crews use `_run`).
+- Power on a product that is neither cloud nor dedicated ends as "not confirmed" (api-my answers no ret).

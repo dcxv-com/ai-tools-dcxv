@@ -2,6 +2,7 @@ import { test, expect, describe } from 'bun:test'
 import { readFileSync, readdirSync, existsSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import * as Q from '../src/queries.js'
+import { dcxvTools } from '../src/index.js'
 
 // Every operation validated against api-my's SDL (as cli/test/schema-sync.test.js): an unknown field nulls
 // the whole answer in production, so a wrong one must fail here. Skips without api-my beside this dir.
@@ -30,14 +31,39 @@ describe('schema sync vs api-my SDL', () => {
   test('the validator rejects an unknown field (negative control)', () => {
     expect(validate(schema, parse('query { productMy { id nosuchfield } }'), specifiedRules).length).toBeGreaterThan(0)
   })
-  // the order / quote inputs the tools build, typed against inpProdOrder / inpDnsRec / inpProdSet
-  test('built variables match the input types', () => {
-    const { coerceInputValue } = createRequire(API + 'package.json')('graphql')
-    const inp = { type: 'cloud', vid: 16, cores: 2, ram: '4', hdd: '40', ip: 1, backup: 0, oid: 26, os: 'Ubuntu 26.04', hostname: 'web-1', sshkey: 'ssh-ed25519 AAAA x', idem: 'agent-run-0001', price: 12.5 }
-    expect(() => coerceInputValue(inp, schema.getType('inpProdOrder'))).not.toThrow()
-    expect(() => coerceInputValue({ ...inp, ram: 4 }, schema.getType('inpProdOrder'))).toThrow()
-    expect(() => coerceInputValue({ id: 9, cmd: 'STOP' }, schema.getType('inpProdSet'))).not.toThrow()
-    expect(() => coerceInputValue({ id: 77, name: '@', type: 'TXT', rdata: 'x', ttl: 300 }, schema.getType('inpDnsRec'))).not.toThrow()
-    expect(() => coerceInputValue({ domain: 'example.com', name: 'www', type: 'A', rdata: '1.2.3.4' }, schema.getType('inpDnsRec'))).not.toThrow()
+  // the variables the tools really send (captured), typed against each operation's variable definitions
+  test('variables the tools build match the input types', async () => {
+    const { coerceInputValue, typeFromAST } = createRequire(API + 'package.json')('graphql')
+    const sent = []
+    const ANSWERS = {
+      productOS: [{ id: 26, name: 'Ubuntu 26.04' }], productCalcPrice: { price: 12.5, ok: true }, userMy: { rest: 100 },
+      productOrder: { id: 1, next_pay: 1800000000 }, productSet: { id: 9, ret: 'STOPPED' }, dnsRecMod: '{"ok":true}',
+      productId: { id: 9 }, dnsRecs: '{"recs":[]}',
+    }
+    const fakeFetch = async (_u, o) => {
+      const body = JSON.parse(o.body)
+      sent.push(body)
+      const name = body.query.match(/\{\s*([A-Za-z]+)/)[1]
+      return Response.json({ data: { [name]: ANSWERS[name] } })
+    }
+    const t = dcxvTools({ apiKey: 'k', allowWrite: true, allowBilling: true, fetch: fakeFetch })
+    const spec = { cluster: 16, cores: 2, ramGb: 4, diskGb: 40, ips: 1, backup: 0, osId: 26 }
+    await t.quoteCloudPrice.execute(spec, {})
+    await t.orderCloudServer.execute({ ...spec, hostname: 'web-1', sshkey: 'ssh-ed25519 AAAA x', idem: 'agent-run-0001' }, {})
+    await t.powerServer.execute({ id: 9, action: 'stop' }, {})
+    await t.setDnsRecord.execute({ domain: 'example.com', name: 'www', type: 'A', rdata: '1.2.3.4' }, {})
+    await t.setDnsRecord.execute({ id: 77, name: '@', type: 'TXT', rdata: 'x', ttl: 300 }, {})
+    await t.getServer.execute({ id: 9 }, {})
+    await t.getDnsZone.execute({ domain: 'example.com' }, {})
+    const withVars = sent.filter(b => b.variables)
+    expect(withVars.length).toBe(8)
+    for (const { query, variables } of withVars) {
+      for (const def of parse(query).definitions[0].variableDefinitions) {
+        const type = typeFromAST(schema, def.type)
+        expect(() => coerceInputValue(variables[def.variable.name.value], type)).not.toThrow()
+      }
+    }
+    // negative control: ram as a number is refused by inpProdOrder
+    expect(() => coerceInputValue({ type: 'cloud', ram: 4 }, schema.getType('inpProdOrder'))).toThrow()
   })
 })

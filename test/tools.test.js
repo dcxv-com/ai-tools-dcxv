@@ -238,43 +238,78 @@ describe('write tools', () => {
 
 describe('billing tool', () => {
   const b = () => tools({ allowBilling: true })
-  const spec = { cluster: 16, cores: 2, ramGb: 4, diskGb: 40, ips: 1, backup: 0, osId: 26 }
-  test('orders at the quoted price', async () => {
+  const spec = { cluster: 16, cores: 2, ramGb: 4, diskGb: 40, ips: 1, backup: 0, osId: 26, idem: 'agent-run-0001' }
+  const RICH = { rest: 100, overdraft: false, curr: 'EUR' }
+  const ready = (order = (v) => ({ id: 1001, price: v.inp.price, next_pay: 1800000000, err: null })) => {
     answers.productOS = OS
     answers.productCalcPrice = { price: 12.5, ok: true }
-    answers.productOrder = (v) => ({ id: 1001, price: v.inp.price, next_pay: 1800000000, err: null })
-    const r = await b().orderCloudServer.execute({ ...spec, hostname: 'web-1', idem: 'agent-run-0001' }, {})
+    answers.userMy = RICH
+    answers.productOrder = order
+  }
+  const ordered = () => calls.some(c => c.name === 'productOrder')
+
+  test('orders at the quoted price with the idem', async () => {
+    ready()
+    const r = await b().orderCloudServer.execute({ ...spec, hostname: 'web-1' }, {})
     expect(r.id).toBe(1001)
-    expect(calls.map(c => c.name)).toEqual(['productOS', 'productCalcPrice', 'productOrder'])
-    expect(calls[2].body.variables.inp).toEqual({ type: 'cloud', vid: 16, cores: 2, ram: '4', hdd: '40', ip: 1, backup: 0, oid: 26, os: 'Ubuntu 26.04', hostname: 'web-1', idem: 'agent-run-0001', price: 12.5 })
-    expect(calls[2].body.query).not.toMatch(/\bpass\b/)
+    expect(calls.map(c => c.name)).toEqual(['productOS', 'productCalcPrice', 'userMy', 'productOrder'])
+    expect(calls[3].body.variables.inp).toEqual({ type: 'cloud', vid: 16, cores: 2, ram: '4', hdd: '40', ip: 1, backup: 0, oid: 26, os: 'Ubuntu 26.04', hostname: 'web-1', idem: 'agent-run-0001', price: 12.5 })
+    expect(calls[3].body.query).not.toMatch(/\bpass\b/)
   })
-  test('refused quote: no order sent', async () => {
-    answers.productOS = OS
-    answers.productCalcPrice = { price: 0, ok: false, reason: 'unknown_vid' }
-    await expect(b().orderCloudServer.execute(spec, {})).rejects.toThrow(/unknown_vid/)
-    expect(calls.some(c => c.name === 'productOrder')).toBe(false)
+  test('a date string next_pay is paid', async () => {
+    ready(() => ({ id: 1002, next_pay: '2027-01-24T00:00:00.000Z' }))
+    expect((await b().orderCloudServer.execute(spec, {})).id).toBe(1002)
   })
-  test('null quote: no order sent', async () => {
-    answers.productOS = OS
-    answers.productCalcPrice = null
-    await expect(b().orderCloudServer.execute(spec, {})).rejects.toThrow(/no result/)
-    expect(calls.some(c => c.name === 'productOrder')).toBe(false)
+  test('refused, null or zero quote: no order sent', async () => {
+    for (const calc of [{ price: 0, ok: false, reason: 'unknown_vid' }, null, { price: 0, ok: true }, { price: null, ok: true }, { price: -5, ok: true }]) {
+      ready()
+      calls = []
+      answers.productCalcPrice = calc
+      await expect(b().orderCloudServer.execute(spec, {})).rejects.toThrow(DcxvError)
+      expect(ordered()).toBe(false)
+    }
+  })
+  test('balance too low: refused before the order', async () => {
+    ready()
+    answers.userMy = { rest: 12.49, overdraft: false, curr: 'EUR' }
+    await expect(b().orderCloudServer.execute(spec, {})).rejects.toThrow(/Balance too low.*Nothing was ordered/)
+    expect(ordered()).toBe(false)
+  })
+  test('exact balance and overdraft accounts may order', async () => {
+    ready()
+    answers.userMy = { rest: 12.5, overdraft: false }
+    expect((await b().orderCloudServer.execute(spec, {})).id).toBe(1001)
+    answers.userMy = { rest: -20, overdraft: true }
+    expect((await b().orderCloudServer.execute(spec, {})).id).toBe(1001)
   })
   test('unknown OS: nothing priced or ordered', async () => {
-    answers.productOS = OS
+    ready()
     await expect(b().orderCloudServer.execute({ ...spec, osId: 999 }, {})).rejects.toThrow(/Unknown OS id/)
     expect(calls.map(c => c.name)).toEqual(['productOS'])
   })
-  test('order err / null / no id are errors', async () => {
-    answers.productOS = OS
-    answers.productCalcPrice = { price: 12.5, ok: true }
-    answers.productOrder = { id: null, err: 'rate limit', code: 'RATE' }
-    await expect(b().orderCloudServer.execute(spec, {})).rejects.toThrow(/rate limit \(RATE\)/)
-    answers.productOrder = null
-    await expect(b().orderCloudServer.execute(spec, {})).rejects.toThrow(/no result/)
-    answers.productOrder = { id: null, err: null }
+  test('created unpaid (next_pay null / 0 / zero date) is an error that says do not order again', async () => {
+    for (const next_pay of [null, 0, '0', '0000-00-00', undefined]) {
+      ready(() => ({ id: 1003, next_pay }))
+      await expect(b().orderCloudServer.execute(spec, {})).rejects.toThrow(/Order 1003 was created but not paid.*Do not order again/)
+    }
+  })
+  test('refusal: err / no id', async () => {
+    ready(() => ({ id: null, err: 'rate limit', code: 'RATE' }))
+    await expect(b().orderCloudServer.execute(spec, {})).rejects.toThrow(/rate limit \(RATE\)\. Nothing was ordered/)
+    ready(() => ({ id: null, err: null }))
     await expect(b().orderCloudServer.execute(spec, {})).rejects.toThrow(/no product id/)
+  })
+  test('null answer or a lost response: outcome unknown, retry with the same idem', async () => {
+    ready(() => null)
+    await expect(b().orderCloudServer.execute(spec, {})).rejects.toThrow(/outcome unknown.*same idem agent-run-0001/)
+    ready()
+    const flaky = (u, o) => JSON.parse(o.body).query.includes('productOrder') ? Promise.reject(new Error('socket hang up')) : fetch(u, o)
+    const t = dcxvTools({ apiKey: KEY, baseUrl: base, allowBilling: true, fetch: flaky })
+    await expect(t.orderCloudServer.execute(spec, {})).rejects.toThrow(/outcome unknown/)
+  })
+  test('a scope refusal of the order is not "unknown"', async () => {
+    ready(() => ({ __raw: { errors: [{ message: 'API key scope: billing required' }], data: { productOrder: null } } }))
+    await expect(b().orderCloudServer.execute(spec, {})).rejects.toThrow(/billing required/)
   })
 })
 
@@ -283,17 +318,20 @@ describe('input schemas (what the AI SDK validates before execute)', () => {
   const ok = (name, input) => t[name].inputSchema.safeParse(input).success
   test('ids are positive ints', () => {
     expect(ok('getServer', { id: 1 })).toBe(true)
-    for (const id of [0, -1, 1.5, '1', null]) expect(ok('getServer', { id })).toBe(false)
+    expect(ok('getServer', { id: 2147483647 })).toBe(true)
+    for (const id of [0, -1, 1.5, '1', null, true, 2147483648]) expect(ok('getServer', { id })).toBe(false)
   })
   test('power action enum', () => {
     expect(ok('powerServer', { id: 1, action: 'reset' })).toBe(true)
     expect(ok('powerServer', { id: 1, action: 'reinstall' })).toBe(false)
   })
   test('cloud spec bounds', () => {
-    const base = { cluster: 16, cores: 1, ramGb: 1, diskGb: 1, osId: 26 }
+    const base = { cluster: 16, cores: 1, ramGb: 1, diskGb: 1, osId: 26, idem: 'agent-run-0001' }
     expect(ok('orderCloudServer', base)).toBe(true)
+    expect(ok('orderCloudServer', { ...base, idem: undefined })).toBe(false)
     expect(ok('orderCloudServer', { ...base, cores: 97 })).toBe(false)
-    expect(ok('orderCloudServer', { ...base, backup: 8 })).toBe(false)
+    expect(ok('orderCloudServer', { ...base, backup: 30 })).toBe(true)
+    expect(ok('orderCloudServer', { ...base, backup: 31 })).toBe(false)
     expect(ok('orderCloudServer', { ...base, ips: 0 })).toBe(false)
     expect(ok('orderCloudServer', { ...base, osId: undefined })).toBe(false)
     expect(ok('orderCloudServer', { ...base, idem: 'short' })).toBe(false)
@@ -333,7 +371,24 @@ describe('end to end with the AI SDK', () => {
         { content: [{ type: 'text', text: 'done' }], finishReason: { unified: 'stop', raw: undefined }, usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } }, warnings: [] },
       ],
     })
-    await generateText({ model, tools: tools({ allowWrite: true }), prompt: 'buy', stopWhen: stepCountIs(3) }).catch(() => {})
+    const r = await generateText({ model, tools: tools({ allowWrite: true }), prompt: 'buy', stopWhen: stepCountIs(3) }).catch(e => e)
     expect(calls.length).toBe(0)
+    // either the SDK refuses the unknown tool outright or reports it back to the model as an error
+    const errs = r instanceof Error ? [r] : r.steps.flatMap(s => s.content).filter(p => p.type === 'tool-error')
+    expect(errs.length).toBeGreaterThan(0)
+  })
+  test('an API refusal reaches the model as a tool error', async () => {
+    answers.productSet = { id: 9, err: 'rate limit 42' }
+    const model = new MockLanguageModelV3({
+      doGenerate: [
+        { content: [{ type: 'tool-call', toolCallId: 'c1', toolName: 'powerServer', input: '{"id":9,"action":"reset"}' }], finishReason: { unified: 'tool-calls', raw: undefined }, usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } }, warnings: [] },
+        { content: [{ type: 'text', text: 'failed' }], finishReason: { unified: 'stop', raw: undefined }, usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } }, warnings: [] },
+      ],
+    })
+    const r = await generateText({ model, tools: tools({ allowWrite: true }), prompt: 'reset 9', stopWhen: stepCountIs(3) })
+    const err = r.steps[0].content.find(p => p.type === 'tool-error')
+    expect(err.toolName).toBe('powerServer')
+    expect(String(err.error.message || err.error)).toMatch(/rate limit 42/)
+    expect(String(err.error.message || err.error)).not.toContain(KEY)
   })
 })

@@ -1,5 +1,7 @@
 // GraphQL over HTTP for the DCXV API (api-my): POST <base>/api/graphql, Authorization: Bearer <API key>.
 export class DcxvError extends Error {}
+// the request may or may not have reached api-my: a write's outcome is unknown
+const transport = (msg) => Object.assign(new DcxvError(msg), { transport: true })
 
 export const DEFAULT_BASE_URL = 'https://dcxv.com'
 // plain http only to this machine (tests, a local proxy): the key goes in a header
@@ -29,14 +31,14 @@ export const makeClient = ({ apiKey = process.env.DCXV_API_KEY, baseUrl, fetch: 
         signal: AbortSignal.timeout(timeoutMs),
       })
     } catch (e) {
-      throw new DcxvError(`Network error contacting the DCXV API: ${e.message}`)
+      throw transport(`Network error contacting the DCXV API: ${e.message}`)
     }
-    if (!res.ok) throw new DcxvError(`HTTP ${res.status} from the DCXV API`)
+    if (!res.ok) throw transport(`HTTP ${res.status} from the DCXV API`)
     const text = await res.text()
     // api-my answers an empty 200 to some malformed requests (a variable of the wrong type)
-    if (!text) throw new DcxvError('Empty response from the DCXV API (usually a variable of the wrong type)')
+    if (!text) throw transport('Empty response from the DCXV API (usually a variable of the wrong type)')
     let json
-    try { json = JSON.parse(text) } catch { throw new DcxvError('Non-JSON response from the DCXV API') }
+    try { json = JSON.parse(text) } catch { throw transport('Non-JSON response from the DCXV API') }
     if (json?.errors?.length) {
       const msg = json.errors.map(e => e?.message || 'unknown error').join('; ')
       throw new DcxvError('DCXV API error: ' + msg + (/API key scope:/.test(msg) ? SCOPE_HINT : ''))

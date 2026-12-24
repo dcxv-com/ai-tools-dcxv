@@ -1,4 +1,4 @@
-"""Copies of ../src/queries.js (the source; tests/test_queries.py checks they match, the JS schema-sync test checks them against api-my SDL)."""
+"""Copies of ../src/queries.js (the source; tests/test_core.py test_queries_match_js checks they match, the JS schema-sync test checks them against api-my SDL)."""
 
 Q_ACCOUNT = '''query {
   userMy { id fname lname email rest curr sign discount overdraft need_pay can_pay }

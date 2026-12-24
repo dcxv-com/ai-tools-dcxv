@@ -134,7 +134,25 @@ def _quote(c, inp):
     calc = _field(c.request(Q.Q_CALC_PRICE, {'inp': inp}), 'productCalcPrice')
     if not calc.get('ok'):
         raise DcxvError(f'Price check refused: {calc.get("reason") or "unknown reason"}')
+    try:
+        ok = float(calc.get('price')) > 0
+    except (TypeError, ValueError):
+        ok = False
+    if not ok:
+        raise DcxvError('Price check returned no valid price')
     return calc
+
+
+def _paid(next_pay):
+    # as api-my lib/mcp.js unpaid(): null, 0 or no date = unpaid; epoch seconds or a date string = paid until
+    if isinstance(next_pay, bool) or next_pay is None:
+        return False
+    if isinstance(next_pay, (int, float)):
+        return next_pay > 0
+    s = str(next_pay).strip()
+    if re.fullmatch(r'\d+(\.\d+)?', s):
+        return float(s) > 0
+    return bool(re.match(r'[1-9]\d{3}-\d\d-\d\d', s))
 
 
 # api-my's ret when Proxmox / the BMC confirmed the command; a failed one answers no ret and no err
@@ -147,7 +165,7 @@ _SPEC = [
     Param('ram_gb', int, 'RAM in GB', min=1, max=1024),
     Param('disk_gb', int, 'Disk in GB', min=1, max=65536),
     Param('ips', int, 'Public IPv4 addresses, at least 1', required=False, default=1, min=1, max=64),
-    Param('backup', int, 'Backup copies kept, 0..7', required=False, default=0, min=0, max=7),
+    Param('backup', int, 'Backup copies kept, 0..30', required=False, default=0, min=0, max=30),
 ]
 _DOMAIN = {'type': str, 'pattern': _HOST, 'max_len': 253}
 
@@ -173,7 +191,7 @@ def _read_tools(c):
         Tool('list_os', 'OS images a new cloud server can be ordered with: [{id, name}] (end-of-life images left out). Read-only.', [], lambda: _os_list(c)),
         Tool('list_clusters', 'Cloud clusters (location and CPU tier) open for new orders: [{id, name}]. id is the cluster of quote_cloud_price. Read-only.', [], lambda: _clusters(c)),
         Tool('quote_cloud_price', 'Authoritative monthly price of a cloud server, from the DCXV API: {price, ok, reason, promo}. No order, no charge.',
-             _SPEC + [Param('os_id', description='OS id from list_os (licensed images change the price)', required=False, **_ID)], quote_cloud_price),
+             _SPEC + [Param('os_id', description='OS id from list_os', required=False, **_ID)], quote_cloud_price),
         Tool('get_balance', 'Balance of the DCXV account: rest (balance), curr, sign, need_pay (top-up that covers upcoming renewals), overdraft, can_pay. Read-only.', [], get_balance),
         Tool('list_dns_zones', 'DNS zones of the DCXV account: {zones, nses, limits, price}; each zone has domain, status (active, pending, suspended, lapsed), recs, nses, verify. Read-only.', [],
              lambda: _dns(c.request(Q.Q_DNS_ZONES), 'dnsZones')),
@@ -217,23 +235,40 @@ def _write_tools(c):
 
 
 def _billing_tools(c):
-    def order_cloud_server(os_id, hostname=None, sshkey=None, idem=None, **a):
+    def order_cloud_server(os_id, idem, hostname=None, sshkey=None, **a):
         inp = _order_input(a, _os_by_id(c, os_id))
-        for k, v in (('hostname', hostname), ('sshkey', sshkey), ('idem', idem)):
+        for k, v in (('hostname', hostname), ('sshkey', sshkey)):
             if v:
                 inp[k] = v
-        price = _quote(c, inp)['price']
-        r = _field(c.request(Q.M_PRODUCT_ORDER, {'inp': {**inp, 'price': price}}), 'productOrder')
+        inp['idem'] = idem
+        price = float(_quote(c, inp)['price'])
+        # an order the balance does not cover is still created, unpaid, and charged on the next top-up: refuse it here
+        u = _field(c.request(Q.Q_ACCOUNT), 'userMy')
+        if not u.get('overdraft') and round(float(u.get('rest') or 0) * 100) < round(price * 100):
+            raise DcxvError(f'Balance too low: the first month costs {price} {u.get("curr") or "EUR"}, the balance is {u.get("rest")}. '
+                            'Nothing was ordered; top up at https://dcxv.com/my')
+        unknown = f'Order outcome unknown: check list_servers before ordering again (repeating with the same idem {idem} is safe)'
+        try:
+            r = c.request(Q.M_PRODUCT_ORDER, {'inp': {**inp, 'price': price}}).get('productOrder')
+        except DcxvError as e:
+            if e.transport:
+                raise DcxvError(unknown) from None
+            raise
+        if not r:
+            raise DcxvError(unknown)
         if r.get('err') or not r.get('id'):
-            raise DcxvError(f'Order refused: {r.get("err") or "no product id"}' + (f' ({r["code"]})' if r.get('code') else ''))
+            raise DcxvError(f'Order refused: {r.get("err") or "no product id"}' + (f' ({r["code"]})' if r.get('code') else '') + '. Nothing was ordered')
+        if not _paid(r.get('next_pay')):
+            raise DcxvError(f'Order {r["id"]} was created but not paid (balance too low): it is charged automatically on a top-up within 7 days, '
+                            'or remove it in the portal. Do not order again')
         return r
 
     return [
-        Tool('order_cloud_server', 'Order a new cloud server and pay the first term from the account balance at once (no undo). Checks the price first (quote_cloud_price) and orders at that price. Returns the new product (id, price, next_pay, login, ...; the password is in the DCXV portal). next_pay null = created unpaid (too little balance).',
+        Tool('order_cloud_server', 'Order a new cloud server and pay the first month from the account balance at once (no undo). Checks the price (as quote_cloud_price) and the balance first: too little balance = refused, nothing ordered. idem: a key unique to this order; repeat a failed call with the same idem, a repeat answers the first order instead of buying a second. Returns the new product (id, price, next_pay, login, ...; the password is in the DCXV portal).',
              _SPEC + [Param('os_id', description='OS id from list_os', **_ID),
                       Param('hostname', str, 'Optional hostname', required=False, pattern=_HOST, max_len=253),
                       Param('sshkey', str, 'Optional public SSH key for root', required=False, pattern=r'[^\x00-\x1f]+', max_len=16384),
-                      Param('idem', str, 'Idempotency key: a repeat with the same key returns the first order', required=False, pattern=r'[A-Za-z0-9_-]{8,64}')],
+                      Param('idem', str, 'Idempotency key unique to this order, 8-64 of A-Z a-z 0-9 _ -', pattern=r'[A-Za-z0-9_-]{8,64}')],
              order_cloud_server),
     ]
 

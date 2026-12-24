@@ -46,14 +46,14 @@ const clusters = async (gql) => {
   return table.filter(r => r && r.type === 'cloud' && r.sell).map(r => ({ id: Number(r.vid), name: String(r.cpu) }))
 }
 
-const id = z.number().int().positive()
+const id = z.number().int().positive().max(2147483647)
 const cloudSpec = {
   cluster: id.describe('Cluster id from listClusters'),
   cores: z.number().int().min(1).max(96).describe('vCPU cores'),
   ramGb: z.number().int().min(1).max(1024).describe('RAM in GB'),
   diskGb: z.number().int().min(1).max(65536).describe('Disk in GB'),
   ips: z.number().int().min(1).max(64).default(1).describe('Public IPv4 addresses, at least 1'),
-  backup: z.number().int().min(0).max(7).default(0).describe('Backup copies kept, 0..7'),
+  backup: z.number().int().min(0).max(30).default(0).describe('Backup copies kept, 0..30'),
 }
 // inpProdOrder: ram and hdd are Strings in the schema, cores / ip / backup / vid / oid Ints
 const orderInput = (a, os) => ({
@@ -63,7 +63,15 @@ const orderInput = (a, os) => ({
 const quote = async (gql, inp) => {
   const calc = field(await gql(Q_CALC_PRICE, { inp }), 'productCalcPrice')
   if (!calc.ok) throw new DcxvError(`Price check refused: ${calc.reason || 'unknown reason'}`)
+  if (!(Number(calc.price) > 0)) throw new DcxvError('Price check returned no valid price')
   return calc
+}
+
+// as api-my lib/mcp.js unpaid(): null, 0 or no date = unpaid; epoch seconds or a date = paid until
+const paid = (v) => {
+  if (v === null || v === undefined || typeof v === 'boolean') return false
+  if (/^\d+(\.\d+)?$/.test(String(v).trim())) return Number(v) > 0
+  return +new Date(v) > 0
 }
 
 // api-my's ret when Proxmox / the BMC confirmed the command; a failed one answers no ret and no err
@@ -95,7 +103,7 @@ const readTools = (gql) => ({
   }),
   quoteCloudPrice: tool({
     description: 'Authoritative monthly price of a cloud server, from the DCXV API: {price, ok, reason, promo}. No order, no charge.',
-    inputSchema: z.object({ ...cloudSpec, osId: id.optional().describe('OS id from listOs (licensed images change the price)') }),
+    inputSchema: z.object({ ...cloudSpec, osId: id.optional().describe('OS id from listOs') }),
     execute: async (a) => quote(gql, orderInput(a, a.osId ? await osById(gql, a.osId) : null)),
   }),
   getBalance: tool({
@@ -150,22 +158,37 @@ const writeTools = (gql) => ({
 
 const billingTools = (gql) => ({
   orderCloudServer: tool({
-    description: 'Order a new cloud server and pay the first term from the account balance at once (no undo). Checks the price first (quoteCloudPrice) and orders at that price. Returns the new product (id, price, next_pay, login, ...; the password is in the DCXV portal). next_pay null = created unpaid (too little balance).',
+    description: 'Order a new cloud server and pay the first month from the account balance at once (no undo). Checks the price (as quoteCloudPrice) and the balance first: too little balance = refused, nothing ordered. idem: a key unique to this order; repeat a failed call with the same idem, a repeat answers the first order instead of buying a second. Returns the new product (id, price, next_pay, login, ...; the password is in the DCXV portal).',
     inputSchema: z.object({
       ...cloudSpec,
       osId: id.describe('OS id from listOs'),
       hostname: z.string().max(253).regex(HOST).optional(),
       sshkey: z.string().min(1).max(16384).regex(/^[^\x00-\x1f]+$/).optional().describe('Public SSH key for root'),
-      idem: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/).optional().describe('Idempotency key: a repeat with the same key returns the first order'),
+      idem: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/).describe('Idempotency key unique to this order, 8-64 of A-Z a-z 0-9 _ -'),
     }),
     execute: async (a) => {
       const inp = orderInput(a, await osById(gql, a.osId))
       if (a.hostname) inp.hostname = a.hostname
       if (a.sshkey) inp.sshkey = a.sshkey
-      if (a.idem) inp.idem = a.idem
-      const { price } = await quote(gql, inp)
-      const r = field(await gql(M_PRODUCT_ORDER, { inp: { ...inp, price } }), 'productOrder')
-      if (r.err || !r.id) throw new DcxvError(`Order refused: ${r.err || 'no product id'}${r.code ? ` (${r.code})` : ''}`)
+      inp.idem = a.idem
+      const price = Number((await quote(gql, inp)).price)
+      // an order the balance does not cover is still created, unpaid, and charged on the next top-up: refuse it here
+      const u = field(await gql(Q_ACCOUNT), 'userMy')
+      if (!u.overdraft && Math.round(Number(u.rest) * 100) < Math.round(price * 100)) {
+        throw new DcxvError(`Balance too low: the first month costs ${price} ${u.curr || 'EUR'}, the balance is ${u.rest}. Nothing was ordered; top up at https://dcxv.com/my`)
+      }
+      const unknown = `Order outcome unknown: check listServers before ordering again (repeating with the same idem ${a.idem} is safe)`
+      let r
+      try {
+        r = (await gql(M_PRODUCT_ORDER, { inp: { ...inp, price } })).productOrder
+      } catch (e) {
+        throw e.transport ? new DcxvError(unknown) : e
+      }
+      if (!r) throw new DcxvError(unknown)
+      if (r.err || !r.id) throw new DcxvError(`Order refused: ${r.err || 'no product id'}${r.code ? ` (${r.code})` : ''}. Nothing was ordered`)
+      if (!paid(r.next_pay)) {
+        throw new DcxvError(`Order ${r.id} was created but not paid (balance too low): it is charged automatically on a top-up within 7 days, or remove it in the portal. Do not order again`)
+      }
       return r
     },
   }),

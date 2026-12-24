@@ -51,9 +51,9 @@ Options of `dcxvTools()`:
 | `getDnsZone` | read | records of one zone |
 | `powerServer` | `allowWrite`, key `write` | start, stop, shutdown, reset; returns once the server confirmed |
 | `setDnsRecord` | `allowWrite`, key `write` | add (domain) or replace (id) an A, AAAA, CNAME, MX, TXT, SRV or CAA record |
-| `orderCloudServer` | `allowBilling`, key `write` + `billing` | prices, then orders a cloud server; the first term is charged at once, no undo |
+| `orderCloudServer` | `allowBilling`, key `write` + `billing` | checks price and balance, then orders a cloud server; the first month is charged at once, no undo; needs an idempotency key `idem` |
 
-A failed call throws (the AI SDK hands the message to the model): a refusal by the API, a missing scope, a power command the server did not confirm, a price check that failed (then nothing is ordered).
+A failed call throws (the AI SDK hands the message to the model): a refusal by the API, a missing scope, a power command the server did not confirm, a price or balance check that failed (then nothing is ordered), an order whose outcome is unknown (retry with the same `idem`).
 
 Passwords are never returned: get them in the DCXV portal.
 
