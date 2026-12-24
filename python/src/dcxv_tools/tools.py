@@ -234,7 +234,11 @@ def _write_tools(c):
     ]
 
 
-def _billing_tools(c):
+# unanswered: idems whose order went unanswered; a repeat must reach productOrder (it answers the first order), never the
+# balance check, which reads the balance the first order may already have taken
+def _billing_tools(c, unanswered=None):
+    unanswered = set() if unanswered is None else unanswered
+
     def order_cloud_server(os_id, idem, hostname=None, sshkey=None, **a):
         inp = _order_input(a, _os_by_id(c, os_id))
         for k, v in (('hostname', hostname), ('sshkey', sshkey)):
@@ -244,17 +248,21 @@ def _billing_tools(c):
         price = float(_quote(c, inp)['price'])
         # an order the balance does not cover is still created, unpaid, and charged on the next top-up: refuse it here
         u = _field(c.request(Q.Q_ACCOUNT), 'userMy')
-        if not u.get('overdraft') and round(float(u.get('rest') or 0) * 100) < round(price * 100):
+        # overdraft (bill_on_negative) and a sub-account its reseller funds (parent_pays) are charged below zero, as api-my does
+        if idem not in unanswered and not u.get('overdraft') and not u.get('parent_pays') and round(float(u.get('rest') or 0) * 100) < round(price * 100):
             raise DcxvError(f'Balance too low: the first month costs {price} {u.get("curr") or "EUR"}, the balance is {u.get("rest")}. '
-                            'Nothing was ordered; top up at https://dcxv.com/my')
+                            f'This call ordered nothing (if an earlier call with idem {idem} ended "outcome unknown", check list_servers first); '
+                            'top up at https://dcxv.com/my')
         unknown = f'Order outcome unknown: check list_servers before ordering again (repeating with the same idem {idem} is safe)'
         try:
             r = c.request(Q.M_PRODUCT_ORDER, {'inp': {**inp, 'price': price}}).get('productOrder')
         except DcxvError as e:
-            if e.transport:
-                raise DcxvError(unknown) from None
-            raise
+            if not e.transport:
+                raise
+            unanswered.add(idem)
+            raise DcxvError(unknown) from None
         if not r:
+            unanswered.add(idem)
             raise DcxvError(unknown)
         if r.get('err') or not r.get('id'):
             raise DcxvError(f'Order refused: {r.get("err") or "no product id"}' + (f' ({r["code"]})' if r.get('code') else '') + '. Nothing was ordered')
@@ -264,7 +272,7 @@ def _billing_tools(c):
         return r
 
     return [
-        Tool('order_cloud_server', 'Order a new cloud server and pay the first month from the account balance at once (no undo). Checks the price (as quote_cloud_price) and the balance first: too little balance = refused, nothing ordered. idem: a key unique to this order; repeat a failed call with the same idem, a repeat answers the first order instead of buying a second. Returns the new product (id, price, next_pay, login, ...; the password is in the DCXV portal).',
+        Tool('order_cloud_server', 'Order a new cloud server and pay the first month from the account balance at once (no undo). Checks the price (as quote_cloud_price) and the balance first: too little balance = refused. idem: a key unique to this order; repeat a failed call with the same idem, a repeat answers the first order instead of buying a second. Returns the new product (id, price, next_pay, login, ...; the password is in the DCXV portal).',
              _SPEC + [Param('os_id', description='OS id from list_os', **_ID),
                       Param('hostname', str, 'Optional hostname', required=False, pattern=_HOST, max_len=253),
                       Param('sshkey', str, 'Optional public SSH key for root', required=False, pattern=r'[^\x00-\x1f]+', max_len=16384),

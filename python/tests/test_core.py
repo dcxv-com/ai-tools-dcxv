@@ -5,6 +5,7 @@ import re
 import pytest
 from conftest import KEY, OS
 from dcxv_tools import DcxvClient, DcxvError, get_tools
+from dcxv_tools.client import _transport
 
 READ = {'list_servers', 'get_server', 'list_os', 'list_clusters', 'quote_cloud_price', 'get_balance', 'list_dns_zones', 'get_dns_zone'}
 SPEC = {'cluster': 16, 'cores': 2, 'ram_gb': 4, 'disk_gb': 40, 'os_id': 26}
@@ -280,12 +281,12 @@ def test_order_bad_quote_no_order(api, calc):
 def test_order_balance_too_low(api):
     ready(api)
     api.answers['userMy'] = {'rest': 12.49, 'overdraft': False}
-    with pytest.raises(DcxvError, match='Balance too low.*Nothing was ordered'):
+    with pytest.raises(DcxvError, match='Balance too low.*This call ordered nothing'):
         order(api)
     assert 'productOrder' not in api.names()
 
 
-@pytest.mark.parametrize('u', [{'rest': 12.5, 'overdraft': False}, {'rest': -20, 'overdraft': True}])
+@pytest.mark.parametrize('u', [{'rest': 12.5, 'overdraft': False}, {'rest': -20, 'overdraft': True}, {'rest': 0, 'overdraft': False, 'parent_pays': True}])
 def test_order_exact_balance_or_overdraft(api, u):
     ready(api)
     api.answers['userMy'] = u
@@ -306,6 +307,30 @@ def test_order_errors(api, ans, msg):
     ready(api, ans if ans is not None else (lambda v: None))
     with pytest.raises(DcxvError, match=msg):
         order(api)
+
+
+def test_retry_of_unanswered_idem_skips_balance_check(api):
+    ready(api)
+    c = DcxvClient(api_key=KEY, base_url=api.base)
+    real = c.request
+    state = {'drop': True}
+
+    def flaky(q, v=None):
+        if 'productOrder' in q and state.pop('drop', False):
+            raise _transport('Network error contacting the DCXV API: socket hang up')
+        return real(q, v)
+    c.request = flaky
+    t = {x.name: x for x in get_tools(client=c, allow_billing=True)}['order_cloud_server']
+    with pytest.raises(DcxvError, match='outcome unknown'):
+        t(**OSPEC)
+    api.answers['userMy'] = {'rest': 2.5, 'overdraft': False}
+    api.calls.clear()
+    assert t(**OSPEC)['id'] == 1001
+    assert api.calls[-1]['body']['variables']['inp']['idem'] == 'agent-run-0001'
+    api.calls.clear()
+    with pytest.raises(DcxvError, match='Balance too low'):
+        t(**{**OSPEC, 'idem': 'agent-run-0002'})
+    assert 'productOrder' not in api.names()
 
 
 def test_order_lost_answer_is_unknown(api):

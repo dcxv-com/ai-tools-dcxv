@@ -156,9 +156,11 @@ const writeTools = (gql) => ({
   }),
 })
 
-const billingTools = (gql) => ({
+// idems whose order went unanswered: a repeat must reach productOrder (it answers the first order), never the balance check,
+// which reads the balance the first order may already have taken
+const billingTools = (gql, unanswered = new Set()) => ({
   orderCloudServer: tool({
-    description: 'Order a new cloud server and pay the first month from the account balance at once (no undo). Checks the price (as quoteCloudPrice) and the balance first: too little balance = refused, nothing ordered. idem: a key unique to this order; repeat a failed call with the same idem, a repeat answers the first order instead of buying a second. Returns the new product (id, price, next_pay, login, ...; the password is in the DCXV portal).',
+    description: 'Order a new cloud server and pay the first month from the account balance at once (no undo). Checks the price (as quoteCloudPrice) and the balance first: too little balance = refused. idem: a key unique to this order; repeat a failed call with the same idem, a repeat answers the first order instead of buying a second. Returns the new product (id, price, next_pay, login, ...; the password is in the DCXV portal).',
     inputSchema: z.object({
       ...cloudSpec,
       osId: id.describe('OS id from listOs'),
@@ -174,17 +176,23 @@ const billingTools = (gql) => ({
       const price = Number((await quote(gql, inp)).price)
       // an order the balance does not cover is still created, unpaid, and charged on the next top-up: refuse it here
       const u = field(await gql(Q_ACCOUNT), 'userMy')
-      if (!u.overdraft && Math.round(Number(u.rest) * 100) < Math.round(price * 100)) {
-        throw new DcxvError(`Balance too low: the first month costs ${price} ${u.curr || 'EUR'}, the balance is ${u.rest}. Nothing was ordered; top up at https://dcxv.com/my`)
+      // overdraft (bill_on_negative) and a sub-account its reseller funds (parent_pays) are charged below zero, as api-my does
+      if (!unanswered.has(a.idem) && !u.overdraft && !u.parent_pays && Math.round((Number(u.rest) || 0) * 100) < Math.round(price * 100)) {
+        throw new DcxvError(`Balance too low: the first month costs ${price} ${u.curr || 'EUR'}, the balance is ${u.rest}. This call ordered nothing (if an earlier call with idem ${a.idem} ended "outcome unknown", check listServers first); top up at https://dcxv.com/my`)
       }
       const unknown = `Order outcome unknown: check listServers before ordering again (repeating with the same idem ${a.idem} is safe)`
       let r
       try {
         r = (await gql(M_PRODUCT_ORDER, { inp: { ...inp, price } })).productOrder
       } catch (e) {
-        throw e.transport ? new DcxvError(unknown) : e
+        if (!e.transport) throw e
+        unanswered.add(a.idem)
+        throw new DcxvError(unknown)
       }
-      if (!r) throw new DcxvError(unknown)
+      if (!r) {
+        unanswered.add(a.idem)
+        throw new DcxvError(unknown)
+      }
       if (r.err || !r.id) throw new DcxvError(`Order refused: ${r.err || 'no product id'}${r.code ? ` (${r.code})` : ''}. Nothing was ordered`)
       if (!paid(r.next_pay)) {
         throw new DcxvError(`Order ${r.id} was created but not paid (balance too low): it is charged automatically on a top-up within 7 days, or remove it in the portal. Do not order again`)

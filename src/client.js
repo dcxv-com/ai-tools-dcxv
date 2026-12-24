@@ -34,7 +34,8 @@ export const makeClient = ({ apiKey = process.env.DCXV_API_KEY, baseUrl, fetch: 
       throw transport(`Network error contacting the DCXV API: ${e.message}`)
     }
     if (!res.ok) throw transport(`HTTP ${res.status} from the DCXV API`)
-    const text = await res.text()
+    let text
+    try { text = await res.text() } catch (e) { throw transport(`Network error reading the DCXV API answer: ${e.name}`) }
     // api-my answers an empty 200 to some malformed requests (a variable of the wrong type)
     if (!text) throw transport('Empty response from the DCXV API (usually a variable of the wrong type)')
     let json

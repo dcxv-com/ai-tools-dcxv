@@ -272,8 +272,46 @@ describe('billing tool', () => {
   test('balance too low: refused before the order', async () => {
     ready()
     answers.userMy = { rest: 12.49, overdraft: false, curr: 'EUR' }
-    await expect(b().orderCloudServer.execute(spec, {})).rejects.toThrow(/Balance too low.*Nothing was ordered/)
+    await expect(b().orderCloudServer.execute(spec, {})).rejects.toThrow(/Balance too low.*This call ordered nothing/)
     expect(ordered()).toBe(false)
+  })
+  test('a retry with the idem of an unanswered order reaches productOrder despite the now low balance', async () => {
+    ready()
+    let n = 0
+    const flaky = (u, o) => JSON.parse(o.body).query.includes('productOrder') && n++ === 0 ? Promise.reject(new Error('socket hang up')) : fetch(u, o)
+    const t = dcxvTools({ apiKey: KEY, baseUrl: base, allowBilling: true, fetch: flaky })
+    await expect(t.orderCloudServer.execute(spec, {})).rejects.toThrow(/outcome unknown/)
+    answers.userMy = { rest: 2.5, overdraft: false }
+    answers.productOrder = () => ({ id: 1001, next_pay: 1800000000 })
+    calls = []
+    expect((await t.orderCloudServer.execute(spec, {})).id).toBe(1001)
+    expect(calls.at(-1).body.variables.inp.idem).toBe('agent-run-0001')
+    // another idem still gets the balance check
+    calls = []
+    await expect(t.orderCloudServer.execute({ ...spec, idem: 'agent-run-0002' }, {})).rejects.toThrow(/Balance too low/)
+    expect(ordered()).toBe(false)
+  })
+  test('a reseller-funded sub-account (parent_pays) may order with no balance', async () => {
+    ready()
+    answers.userMy = { rest: 0, overdraft: false, parent_pays: true }
+    expect((await b().orderCloudServer.execute(spec, {})).id).toBe(1001)
+  })
+  test('a body that stalls after the headers is "outcome unknown"', async () => {
+    const stall = Bun.serve({
+      port: 0,
+      fetch: async (req) => {
+        const q = (await req.json()).query
+        if (!q.includes('productOrder')) {
+          const name = q.match(/\{\s*([A-Za-z]+)/)[1]
+          return Response.json({ data: { [name]: { productOS: OS, productCalcPrice: { price: 12.5, ok: true }, userMy: RICH }[name] } })
+        }
+        return new Response(new ReadableStream({ start: (c) => c.enqueue(new TextEncoder().encode('{"da')) }), { headers: { 'Content-Type': 'application/json' } })
+      },
+    })
+    try {
+      const t = dcxvTools({ apiKey: KEY, baseUrl: `http://127.0.0.1:${stall.port}`, allowBilling: true, timeoutMs: 300 })
+      await expect(t.orderCloudServer.execute(spec, {})).rejects.toThrow(/outcome unknown/)
+    } finally { stall.stop(true) }
   })
   test('exact balance and overdraft accounts may order', async () => {
     ready()

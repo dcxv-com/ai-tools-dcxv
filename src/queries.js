@@ -3,7 +3,7 @@
 // Credential fields (pass, ipmi, k8sKubeconfig) are never selected: a tool result goes into the model's context.
 
 export const Q_ACCOUNT = `query {
-  userMy { id fname lname email rest curr sign discount overdraft need_pay can_pay }
+  userMy { id fname lname email rest curr sign discount overdraft parent_pays need_pay can_pay }
 }`
 
 export const Q_PRODUCTS = `query {
