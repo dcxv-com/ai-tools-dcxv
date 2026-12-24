@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dcxv-tools"
+version = "0.1.0"
+description = "DCXV hosting tools for AI agents (LangChain, CrewAI, LlamaIndex): servers, OS images, cloud prices, balance, DNS; power, DNS writes and cloud orders only when enabled."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["dcxv", "langchain", "crewai", "llamaindex", "agents", "tools", "hosting", "vps", "dns"]
+
+[project.optional-dependencies]
+langchain = ["langchain-core>=0.3"]
+crewai = ["crewai>=0.100"]
+llamaindex = ["llama-index-core>=0.12"]
+test = ["pytest>=8"]
+
+[project.urls]
+Homepage = "https://dcxv.com/cli"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

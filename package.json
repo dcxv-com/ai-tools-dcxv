@@ -1,0 +1,31 @@
+{
+  "name": "dcxv-ai-tools",
+  "version": "0.1.0",
+  "description": "DCXV hosting tools for the Vercel AI SDK: servers, OS images, cloud prices, balance, DNS; power, DNS writes and cloud orders only when enabled.",
+  "keywords": ["dcxv", "ai", "ai-sdk", "vercel-ai", "tools", "agent", "hosting", "vps", "cloud", "dns"],
+  "homepage": "https://dcxv.com/cli",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": ["src", "README.md"],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "bun test test",
+    "lint": "eslint ."
+  },
+  "peerDependencies": {
+    "ai": ">=5",
+    "zod": "^3.25.0 || ^4"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "ai": "^7.1.20",
+    "eslint": "^10.17.0",
+    "globals": "^17.15.1",
+    "zod": "^4.6.7"
+  }
+}
